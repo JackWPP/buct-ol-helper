@@ -30,6 +30,16 @@ PAUSED = "paused"
 ANOMALY_COOLDOWNS = [60.0, 300.0, 900.0]
 MAX_BACKOFF_LEVEL = len(ANOMALY_COOLDOWNS)
 
+# 单条心跳允许的最大位置步进 = heartbeat_tick × 该系数。
+# 平台校验相邻心跳的 cp 差值，实测超过 10 秒即返回 "cp 10 seconds longer" 判为 anomaly；
+# 事件循环偶发卡顿（DB 写入 / 网络等待）会让两拍之间实际过去十几秒，cp 一跳就被判异常。
+# 取 1.4 倍（5s tick → 7s）留足余量，卡顿造成的时间缺口用后续几拍分摊补齐，不丢总时长。
+CP_MAX_STEP_FACTOR = 1.4
+# 缺口累积上限（按拍计）：超过说明卡了很久，直接丢弃避免长时间追赶
+CP_CARRY_MAX_TICKS = 8
+# 位置型异常（cp 超前）的最大重试次数，超过才放弃章节
+CP_ANOMALY_MAX_RETRIES = 6
+
 
 def _rand_suffix(n: int = 4) -> str:
     return "".join(random.choice(string.ascii_lowercase) for _ in range(n))
@@ -278,6 +288,7 @@ class VideoWorker:
             events.append(make_event(et, start_pos, base_ts + idx * 250))
 
         pos = start_pos
+        carry = 0.0  # 待补的位置缺口（真实流逝时间 - 已推进位置），按拍分摊，避免 cp 跳变
         wall_start = time.monotonic()
         last_flush = time.monotonic()
         last_check = time.monotonic()
@@ -289,6 +300,7 @@ class VideoWorker:
         flush_fails = 0
         anomaly_notified_level = 0
         anomaly_count = 0
+        cp_anomaly_count = 0  # 位置超前型异常单独计数，走「回退对齐」而不是风控熔断
         successful = False
 
         self._update_leaf(progress=pos / duration if duration else 0.0, watched_seconds=pos)
@@ -324,7 +336,16 @@ class VideoWorker:
             # 一个心跳节拍
             sleep_s = tick * random.uniform(0.85, 1.15)
             elapsed = await self.m.interruptible_sleep(sleep_s, self.course_db_id)
-            new_pos = pos + elapsed * self._speed
+            # 位置推进做步进钳制：真实流逝时间先记账，单拍最多前进 max_step，
+            # 余量留到后续拍补齐。这样即使事件循环卡顿十几秒，心跳 cp 也不会一次跳过 10 秒
+            # 而触发平台的 "cp N seconds longer" 判定。
+            carry += elapsed * self._speed
+            max_step = max(2.0, tick * CP_MAX_STEP_FACTOR * max(self._speed, 0.5))
+            step = min(carry, max_step)
+            carry -= step
+            if carry > tick * CP_CARRY_MAX_TICKS:
+                carry = 0.0
+            new_pos = pos + step
             pos = min(new_pos, duration) if duration else new_pos
             events.append(make_event(C.HEARTBEAT_EVENT, pos))
             self.events_sent += 1
@@ -372,6 +393,28 @@ class VideoWorker:
                 if not flush_ok:
                     continue
                 action, wait_s = self._inspect_heartbeat_response(resp)
+                if action == "anomaly_cp":
+                    # 只是「位置跑太快」：本地 cp 超出平台已接受的位置。属节奏问题而非风控，
+                    # 处理方式是退回平台记录位置 + 丢弃尚未发出的超前事件，然后重新对齐继续，
+                    # 不计入风控熔断（否则一次卡顿就会把正常视频永久判死）。
+                    cp_anomaly_count += 1
+                    log_event(
+                        "warning",
+                        "watch",
+                        f"心跳位置超前平台（第 {cp_anomaly_count} 次），回退对齐：{json.dumps(resp, ensure_ascii=False)[:160]}",
+                    )
+                    pos = await self._resync_pos(platform_course_id, user_id, course, leaf, duration, pos)
+                    events.clear()
+                    carry = 0.0
+                    if cp_anomaly_count >= CP_ANOMALY_MAX_RETRIES:
+                        self._update_leaf(
+                            status="failed",
+                            error_msg="多次无法与平台位置对齐（cp 持续超前），已放弃该章节",
+                        )
+                        log_event("warning", "watch", f"位置持续无法对齐，已放弃：{leaf['title'][:60]}")
+                        return FAILED
+                    await self.m.interruptible_sleep(3.0, self.course_db_id)
+                    continue
                 if action == "anomaly":
                     anomaly_count += 1
                     # 登录过期时平台心跳也会返回 anomaly，误判会导致整门课被批量永久放弃；
@@ -400,6 +443,10 @@ class VideoWorker:
                     self._speed = max(0.5, self._speed / 2)
                     await self.m.interruptible_sleep(cooldown, self.course_db_id)
                     pos = await self._resync_pos(platform_course_id, user_id, course, leaf, duration, pos)
+                    # 位置回退后，队列里尚未发出的事件 cp 全部高于新位置，必须丢弃，
+                    # 否则下一批上报仍会被判 cp 超前。
+                    events.clear()
+                    carry = 0.0
                 elif action == "limit":
                     await self.m.interruptible_sleep((wait_s or 30.0) + 2.0, self.course_db_id)
 
@@ -502,6 +549,10 @@ class VideoWorker:
         if "not login" in low or "未登录" in text:
             raise SessionExpired("心跳响应提示会话失效")
         if "anomaly" in low:
+            # 区分两类异常：平台只是嫌「位置跳太快」时带 "cp N seconds longer"，
+            # 属于节奏问题，退回位置即可；其余 anomaly 才按风控降速退避处理。
+            if re.search(r"cp\s+[0-9.]+\s*seconds?\s+longer", low):
+                return "anomaly_cp", None
             return "anomaly", None
         m = re.search(r"available in ([0-9.]+)\s*second", text, re.I)
         if m:
@@ -543,10 +594,14 @@ class VideoWorker:
     ) -> float:
         prog = await self._safe_progress(platform_course_id, user_id, course, leaf)
         if prog and duration:
+            # 平台只认「已接受的心跳」推进到的位置。本地位置跑得比它快就必须真退回去，
+            # 否则下一条心跳的 cp 依旧超前，会被反复判 "cp N seconds longer"。
+            # （旧实现里 max(platform_pos*0.98, min(current_pos, platform_pos+60))
+            #   在 current_pos 超前时几乎不回落，是异常反复触发的直接原因。）
             platform_pos = float(prog.get("last_point") or (prog["rate"] * duration))
-            # 以平台记录的位置为准（略保守）
-            return min(duration - 1.0, max(platform_pos * 0.98, min(current_pos, platform_pos + 60)))
-        return current_pos * 0.9
+            return max(0.0, min(duration - 1.0, platform_pos))
+        # 拿不到平台进度时保守回退一截，宁可少走也别继续越过平台记录
+        return max(0.0, current_pos * 0.9)
 
     async def _notify_anomaly(self, leaf: dict, reason: str) -> None:
         log_event("warning", "watch", f"风控自适应：{reason}（{leaf['title'][:50]}）")
