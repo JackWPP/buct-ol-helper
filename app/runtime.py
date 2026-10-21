@@ -154,6 +154,16 @@ class Runtime:
                     )
                 ).all()
             )
+            # 失败章节单独统计：这些章节不会被引擎自动重试，若不提示就会被
+            # 「已完成 xx%」掩盖成"全部刷完"（本次线上 33 个漏网就是这样被忽略的）
+            failed_count = len(
+                s.scalars(
+                    select(_Leaf.id).where(
+                        _Leaf.status == "failed",
+                        _Leaf.course_id.in_([c.id for c in enabled]),
+                    )
+                ).all()
+            )
 
         remaining = max(0.0, total_sec - watched_sec)
         eta_sec = remaining / speed / max(1, min(parallel, len(enabled) or 1))
@@ -169,6 +179,8 @@ class Runtime:
             f"已看 {watched_sec / 3600:.1f} 小时 / {total_sec / 3600:.1f} 小时",
             f"近 1 小时完成：{recent_done} 个视频",
         ]
+        if failed_count:
+            lines.append(f"⚠️ 另有 {failed_count} 个章节处于失败状态（不会自动重试，需重置后重刷）")
         if active:
             for a in active[:3]:
                 pos = a.get("position") or 0

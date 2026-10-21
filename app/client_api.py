@@ -186,7 +186,8 @@ def human_summary(overview: dict) -> str:
         f"引擎状态：{'运行中' if engine.get('running') else '已暂停'}"
         f"，并行 {engine.get('active_videos', 0)}/{engine.get('max_parallel')} 路，{engine.get('speed')}x",
         f"课程：{stats.get('courses')} 门（启用 {stats.get('enabled_courses')} 门）",
-        f"视频：{stats.get('done_videos')}/{stats.get('videos')} 已完成",
+        f"视频：{stats.get('done_videos')}/{stats.get('videos')} 已完成"
+        + (f"（未完成 {stats['unfinished_videos']} 个）" if stats.get("unfinished_videos") else ""),
         f"已看 {int(stats.get('watched_seconds', 0) // 60)} 分钟，"
         f"剩余约 {int(stats.get('remaining_seconds', 0) // 3600)} 小时，"
         f"预计还需 {stats.get('eta_seconds', 0) / 3600:.1f} 小时",
