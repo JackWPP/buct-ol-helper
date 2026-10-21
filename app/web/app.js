@@ -114,7 +114,7 @@ function renderStats() {
   const cards = [
     { label: "课程", value: `${st.courses}`, sub: `启用 ${st.enabled_courses}` },
     { label: "视频总数", value: `${st.videos}` },
-    { label: "已完成视频", value: `${st.done_videos}`, cls: "ok", sub: st.videos ? `${Math.round((st.done_videos / st.videos) * 100)}%` : "" },
+    { label: "已完成视频", value: `${st.done_videos}`, cls: "ok", sub: st.videos ? `${Math.round((st.done_videos / st.videos) * 100)}%${st.unfinished_videos ? ` · 还差 ${st.unfinished_videos} 个` : ""}` : "" },
     { label: "已看时长", value: fmtDur(st.watched_seconds) },
     { label: "剩余时长", value: fmtDur(st.remaining_seconds), cls: "accent" },
     { label: "预计耗时", value: fmtDur(st.eta_seconds), sub: "按当前并发/倍速" },

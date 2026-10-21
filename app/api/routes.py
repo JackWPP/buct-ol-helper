@@ -94,6 +94,10 @@ async def auth_logout(request: Request):
 
 def _course_public(course: Course, eta_speed: float, eta_parallel: int, base_url: str = "") -> dict:
     remaining = max(0.0, (course.total_seconds or 0) - (course.watched_seconds or 0))
+    unfinished = max(0, (course.total_videos or 0) - (course.done_videos or 0))
+    if unfinished and remaining < 1.0:
+        # 缺时长章节不参与时长统计，会在「还有视频没刷」时算出剩余 0
+        remaining = (course.total_seconds or 0) / max(1, course.done_videos or 0) * unfinished
     eta_seconds = remaining / eta_speed / max(1, eta_parallel)
     sign = course.course_sign or course.sku_id or ""
     platform_url = (
@@ -113,7 +117,13 @@ def _course_public(course: Course, eta_speed: float, eta_parallel: int, base_url
         "done_videos": course.done_videos,
         "total_seconds": round(course.total_seconds or 0),
         "watched_seconds": round(course.watched_seconds or 0),
-        "progress": round((course.watched_seconds or 0) / course.total_seconds, 4) if course.total_seconds else 0.0,
+        # progress 表示「视频完成率」：看板的进度条与「视频 x/y（z%）」用的是同一个数，
+        # 按时长算会在「缺时长的章节没刷」时虚高到 100%，把人骗过去。
+        "progress": round((course.done_videos or 0) / course.total_videos, 4) if course.total_videos else 0.0,
+        # 时长维度的观看占比单独给出，口径与 total_seconds 一致（都只算已知时长）
+        "time_progress": (
+            round((course.watched_seconds or 0) / course.total_seconds, 4) if course.total_seconds else 0.0
+        ),
         "eta_seconds": round(eta_seconds),
         "last_sync_at": course.last_sync_at.strftime("%m-%d %H:%M") if course.last_sync_at else None,
     }
@@ -345,6 +355,11 @@ async def overview(request: Request):
         course_list = [_course_public(c, speed, parallel, runtime.base_url) for c in courses]
 
     remaining = max(0.0, total_seconds - watched_seconds)
+    unfinished = max(0, total_videos - done_videos)
+    if unfinished and remaining < 1.0:
+        # 还有没刷完的视频却算出「剩余 0」：说明这些章节时长未知、不参与时长统计。
+        # 用已完成视频的平均时长兜底估个缺口，避免看板显示"已全部完成"。
+        remaining = total_seconds / max(1, done_videos) * unfinished
     eta_parallel = max(1, min(parallel, len(enabled) if enabled else 1))
     eta_seconds = remaining / speed / eta_parallel
 
@@ -366,6 +381,7 @@ async def overview(request: Request):
             "enabled_courses": len(enabled),
             "videos": total_videos,
             "done_videos": done_videos,
+            "unfinished_videos": max(0, total_videos - done_videos),
             "total_seconds": round(total_seconds),
             "watched_seconds": round(watched_seconds),
             "remaining_seconds": round(remaining / speed),

@@ -366,13 +366,18 @@ def refresh_course_stats(course_id: int) -> dict[str, Any] | None:
         course.total_videos = len(videos)
         course.done_videos = len(done)
         course.total_seconds = round(sum((l.duration or 0.0) for l in videos), 1)
+        # 时长维度只统计「已知时长」的视频：分母不包含缺时长的章节，分子也不应包含，
+        # 否则 watched 会超过 total（表现为进度条 100% 而视频并未刷完）。
+        # 缺时长章节的完成情况由 done_videos / total_videos 这个口径表达。
         watched = 0.0
         for l in videos:
+            if not l.duration:
+                continue
             if l.status == "done":
-                watched += l.duration or 0.0
+                watched += l.duration
             else:
-                watched += (l.duration or 0.0) * min(1.0, l.progress or 0.0) if l.duration else l.watched_seconds or 0.0
-        course.watched_seconds = round(watched, 1)
+                watched += l.duration * min(1.0, l.progress or 0.0)
+        course.watched_seconds = round(min(watched, course.total_seconds), 1)
 
         now_done = bool(videos) and len(done) == len(videos)
         if now_done:
