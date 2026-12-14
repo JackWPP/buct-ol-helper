@@ -52,10 +52,26 @@ def resolve(url: str | None = None, token: str | None = None) -> tuple[str, str]
     return final_url.rstrip("/"), final_token
 
 
+def _sanitize_proxy_env() -> None:
+    """清理 NO_PROXY 中会让 httpx 崩溃的条目。
+
+    httpx 0.28 解析 NO_PROXY/no_proxy 里带方括号的 IPv6 条目（如 ``[::1]``）时
+    会抛 ``InvalidURL: Invalid port: ':1]'``，CLI / MCP 的每个请求都会在
+    建立客户端时直接失败。只删掉这种方括号条目，其余规则和大小写保持原样。
+    """
+    for key in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(key)
+        if not raw or "[" not in raw:
+            continue
+        kept = [part for part in raw.split(",") if not (part.startswith("[") and part.endswith("]"))]
+        os.environ[key] = ",".join(kept)
+
+
 class ServiceClient:
     def __init__(self, url: str | None = None, token: str | None = None, timeout: float = 60.0) -> None:
         self.url, self.token = resolve(url, token)
         self.timeout = timeout
+        _sanitize_proxy_env()
 
     # ---------------- 基础请求 ----------------
 
