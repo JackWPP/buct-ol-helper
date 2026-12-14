@@ -304,6 +304,22 @@ class VideoWorker:
         cp_anomaly_count = 0  # 位置超前型异常单独计数，走「回退对齐」而不是风控熔断
         successful = False
 
+        def adopt_video_length(video_length: float | None) -> None:
+            """从平台进度补全缺失的时长。
+
+            leaf_info 对部分视频不返回 duration，只能靠进度接口的 video_length 补；
+            新叶子的进度记录要等第一批心跳上报后才会出现。如果只在启动时补一次，
+            这类视频会一直用 d=0.0 上报心跳，cp 一超过 10s 就被平台判
+            "cp N seconds longer"，永远卡在回退循环里。所以回退对齐 / 周期核对
+            拿到新进度时也要补上，后续心跳就能带正确的 d 继续前进。
+            """
+            nonlocal duration
+            if duration or not video_length:
+                return
+            duration = float(video_length)
+            self._update_leaf(duration=duration)
+            log_event("info", "watch", f"从平台进度补全时长：{leaf['title'][:60]}（{int(duration)}s）")
+
         self._update_leaf(progress=pos / duration if duration else 0.0, watched_seconds=pos)
         self.m.set_live(
             self.leaf_db_id,
@@ -404,7 +420,8 @@ class VideoWorker:
                         "watch",
                         f"心跳位置超前平台（第 {cp_anomaly_count} 次），回退对齐：{json.dumps(resp, ensure_ascii=False)[:160]}",
                     )
-                    pos = await self._resync_pos(platform_course_id, user_id, course, leaf, duration, pos)
+                    pos, resync_prog = await self._resync_pos(platform_course_id, user_id, course, leaf, duration, pos)
+                    adopt_video_length(resync_prog)
                     events.clear()
                     carry = 0.0
                     if cp_anomaly_count >= CP_ANOMALY_MAX_RETRIES:
@@ -443,7 +460,8 @@ class VideoWorker:
                     cooldown = ANOMALY_COOLDOWNS[min(self._backoff_level, MAX_BACKOFF_LEVEL) - 1]
                     self._speed = max(0.5, self._speed / 2)
                     await self.m.interruptible_sleep(cooldown, self.course_db_id)
-                    pos = await self._resync_pos(platform_course_id, user_id, course, leaf, duration, pos)
+                    pos, resync_prog = await self._resync_pos(platform_course_id, user_id, course, leaf, duration, pos)
+                    adopt_video_length(resync_prog)
                     # 位置回退后，队列里尚未发出的事件 cp 全部高于新位置，必须丢弃，
                     # 否则下一批上报仍会被判 cp 超前。
                     events.clear()
@@ -456,6 +474,7 @@ class VideoWorker:
                 last_check = time.monotonic()
                 prog = await self._safe_progress(platform_course_id, user_id, course, leaf)
                 if prog:
+                    adopt_video_length(prog.get("video_length"))
                     if prog["completed"] or prog["rate"] >= 0.999:
                         successful = True
                         break
@@ -472,7 +491,8 @@ class VideoWorker:
                                 await self._notify_anomaly(leaf, f"平台进度长时间未增长，已自动降速至 {self._speed}x")
                             cooldown = ANOMALY_COOLDOWNS[min(self._backoff_level, MAX_BACKOFF_LEVEL) - 1]
                             await self.m.interruptible_sleep(cooldown, self.course_db_id)
-                            pos = await self._resync_pos(platform_course_id, user_id, course, leaf, duration, pos)
+                            pos, resync_prog = await self._resync_pos(platform_course_id, user_id, course, leaf, duration, pos)
+                            adopt_video_length(resync_prog)
                     else:
                         stall_strikes = 0
                     last_rate = rate
@@ -592,17 +612,21 @@ class VideoWorker:
         leaf: dict,
         duration: float | None,
         current_pos: float,
-    ) -> float:
+    ) -> tuple[float, float | None]:
         prog = await self._safe_progress(platform_course_id, user_id, course, leaf)
-        if prog and duration:
+        video_length = None
+        if prog and prog.get("video_length"):
+            video_length = float(prog["video_length"])
+        effective_duration = duration or video_length
+        if prog and effective_duration:
             # 平台只认「已接受的心跳」推进到的位置。本地位置跑得比它快就必须真退回去，
             # 否则下一条心跳的 cp 依旧超前，会被反复判 "cp N seconds longer"。
             # （旧实现里 max(platform_pos*0.98, min(current_pos, platform_pos+60))
             #   在 current_pos 超前时几乎不回落，是异常反复触发的直接原因。）
-            platform_pos = float(prog.get("last_point") or (prog["rate"] * duration))
-            return max(0.0, min(duration - 1.0, platform_pos))
+            platform_pos = float(prog.get("last_point") or (prog["rate"] * effective_duration))
+            return max(0.0, min(effective_duration - 1.0, platform_pos)), video_length
         # 拿不到平台进度时保守回退一截，宁可少走也别继续越过平台记录
-        return max(0.0, current_pos * 0.9)
+        return max(0.0, current_pos * 0.9), video_length
 
     async def _notify_anomaly(self, leaf: dict, reason: str) -> None:
         log_event("warning", "watch", f"风控自适应：{reason}（{leaf['title'][:50]}）")
