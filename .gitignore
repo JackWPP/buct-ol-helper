@@ -31,3 +31,6 @@ build/pyinstaller/
 .DS_Store
 Thumbs.db
 *.log
+
+# 本地排查临时产物（含登录二维码，不能提交）
+.workbuddy/

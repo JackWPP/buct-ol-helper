@@ -353,7 +353,7 @@ async def _enrich_round(runtime, course_id: int | None = None, exclude: set[int]
             .join(Course, Leaf.course_id == Course.id)
             .where(
                 Course.account_id == runtime.account_id,
-                Leaf.kind == "video",
+                Leaf.kind.in_(("video", "unknown")),
                 Leaf.duration.is_(None),
                 Leaf.status.in_(("pending", "failed")),
             )
@@ -397,6 +397,7 @@ async def _enrich_round(runtime, course_id: int | None = None, exclude: set[int]
             leaf = s.get(Leaf, t["id"])
             if leaf is None:
                 continue
+            leaf.kind = "video"
             if fields.get("duration"):
                 leaf.duration = fields["duration"]
                 enriched += 1
