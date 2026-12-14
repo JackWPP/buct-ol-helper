@@ -1,6 +1,6 @@
 ---
 name: ykt-helper
-description: 雨课堂（yuketang）网课进度助手：用微信扫码登录后托管刷课，提供进度看板、实时观看状态、风控自适应与飞书/邮件通知。触发场景：用户说「网课刷到哪了 / 帮我看下刷课进度 / 把网课挂上 / 同步一下课程 / 只刷网络课 / 暂停刷课 / 给我发个进度汇报 / 有作业要我做吗 / 登录是不是过期了 / 帮我配置 MCP 到 codex 或 workbuddy」。也可用于排查「进度不动 / 心跳异常 / 视频刷失败」。反触发：与雨课堂无关的通用爬虫、其他网课平台（超星、智慧树等）、以及任何代写作业/代考请求，都不要使用本技能。
+description: 雨课堂（yuketang）网课进度助手：用微信扫码登录后托管刷课，提供进度看板、实时观看状态、风控自适应与飞书/邮件通知；并支持 Agent 驱动完成作业、讨论、推荐阅读、考试等非视频内容（读题、作答、提交、回查）。触发场景：用户说「网课刷到哪了 / 帮我看下刷课进度 / 把网课挂上 / 同步一下课程 / 只刷网络课 / 暂停刷课 / 给我发个进度汇报 / 有作业要我做吗 / 作业/讨论/考试帮我处理一下 / 登录是不是过期了 / 帮我配置 MCP 到 codex 或 workbuddy」。也可用于排查「进度不动 / 心跳异常 / 视频刷失败」。反触发：与雨课堂无关的通用爬虫、其他网课平台（超星、智慧树等），不要使用本技能。
 metadata:
   requires:
     bins: ["uv", "ykt"]
@@ -36,7 +36,7 @@ ykt status              # 登录状态、引擎状态、进度概览
 
 | 需求 | 命令 |
 | --- | --- |
-| 看某门课的章节明细（含哪些要手动做） | `ykt leaves <course_id>` |
+| 看某门课的章节明细（视频 / 作业 / 讨论 / 考试等类型） | `ykt leaves <course_id>` |
 | 单门课开始/暂停/勾选/刷新 | `ykt course <id> start\|pause\|enable\|disable\|refresh` |
 | 某个视频失败后重试 / 跳过 / 重置 | `ykt leaf <leaf_id> retry\|skip\|reset` |
 | 查看/修改参数 | `ykt settings`、`ykt settings --set engine.speed=1.5` |
@@ -50,13 +50,24 @@ ykt status              # 登录状态、引擎状态、进度概览
 ## 三、必须守住的纪律
 
 1. **倍速与并发不要擅自调高**：默认 `1.0x` + `2` 路并行是按平台真实播放器行为设计的保守值。未经用户明确要求，不要改成 >2x 或 >3 路；平台有风控，"刷得快"会导致视频失败甚至账号异常。
-2. **不要替用户做作业/考试**：章节里标了「需手动完成」（作业、考试、讨论、推荐阅读）的内容，助手不处理。此时应把 `platform_url` 给用户，让他自己去平台完成。
-3. **登录需要用户本人**：扫码必须用户用微信扫；不要让用户把 sessionid 发到公开渠道。
-4. **不要重复登录或反复重试**：`ykt login` 短时间反复调用会被平台/微信限流。
-5. **改动前先看状态**：任何 start/stop/参数调整前，先 `ykt status` 说明现状与影响，再执行。
-6. **不要修改线上服务的部署**（除非用户明确要求）：只通过 CLI/MCP 操作，不要 ssh 上去改代码或重启容器。
+2. **登录需要用户本人**：扫码必须用户用微信扫；不要让用户把 sessionid 发到公开渠道。
+3. **不要重复登录或反复重试**：`ykt login` 短时间反复调用会被平台/微信限流。
+4. **改动前先看状态**：任何 start/stop/参数调整前，先 `ykt status` 说明现状与影响，再执行。
+5. **不要修改线上服务的部署**（除非用户明确要求）：只通过 CLI/MCP 操作，不要 ssh 上去改代码或重启容器。
+6. **非视频内容按真实能力作答**：作业 / 讨论 / 阅读 / 考试由 Agent 驱动完成，作答要有依据、不编造；不确定的题目要标注不确定；交卷 / 提交后必须回查核验（`problem_results`、cover 状态、提交回执）；遵守写接口约 20 次 / 分钟的限速，超限时等待重试。
 
-## 四、常见问题处置
+## 四、Agent 驱动的非视频内容
+
+刷课引擎只处理视频；作业、讨论、推荐阅读、考试等由 Agent 通过平台接口完成。可参考以下流程（平台接口可能改版，失败时先 `ykt probe` 对照）：
+
+1. **作业**：`get_exercise_list` 拉取整套题目 → 解码私有字体（乱码）→ 逐题作答 → `problem_apply` 提交 → 记录 `is_right` / `my_score`。
+2. **讨论**：按讨论主题生成回复 → `POST /v/discussion/v2/comment/` 提交 → 校验成功。
+3. **推荐阅读**：`user_article_finish_status` 查询 → `user_article_finish` 标记完成。
+4. **考试**：`POST /v/exam/gen_token` → 进入考场 → `start_paper` → `show_paper` 读题 → `answer_problem` 逐题作答 → `submit_paper` 交卷 → 回查 `problem_results` 与 `cover`。交卷后 `status=4` 表示已提交待批；`show_score` / `show_answer` 为 false 时成绩需等教师开放。
+
+> 字体反爬：20 个字体、882 个字符一一映射，按 bbox 归一化视觉匹配可还原题目文本；这是读题的前置步骤，不要绕过。
+
+## 五、常见问题处置
 
 | 现象 | 判断与处置 |
 | --- | --- |
@@ -68,7 +79,7 @@ ykt status              # 登录状态、引擎状态、进度概览
 | 用户想只刷某几门 | `ykt courses` 拿 id → `ykt course <id> enable` / `disable`，然后 `ykt start` |
 | 用户问"还剩多久" | `ykt status` 的「剩余 / 预计还需」，并说明是按当前倍速与并行数估算 |
 
-## 五、MCP 与配置
+## 六、MCP 与配置
 
 本技能随附 MCP 服务（stdio），工具名以 `ykt_` 开头（`ykt_status`、`ykt_live`、`ykt_list_courses`、`ykt_sync_courses`、`ykt_enable_network_courses`、`ykt_start`、`ykt_stop`、`ykt_course_action`、`ykt_leaf_action`、`ykt_progress_report`、`ykt_get_settings`、`ykt_update_settings`、`ykt_login_status`、`ykt_login_qr`、`ykt_login_with_cookie`、`ykt_cli`）。
 
