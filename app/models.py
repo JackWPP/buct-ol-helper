@@ -95,6 +95,8 @@ class Leaf(Base):
     error_msg: Mapped[str | None] = mapped_column(Text, nullable=True)
     meta_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     last_progress_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # 最近一次向平台核对进度的时刻（用于候选 > 单轮上限时轮转，避免永远只查同一批）
+    last_checked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(DateTime, default=now, onupdate=now)
 
     course: Mapped[Course] = relationship(back_populates="leaves")

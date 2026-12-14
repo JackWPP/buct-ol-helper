@@ -19,6 +19,7 @@ MIGRATIONS: list[tuple[str, str]] = [
     ("courses", "course_sign VARCHAR(64)"),
     ("courses", "is_network BOOLEAN DEFAULT 0"),
     ("leaves", "kind_hint VARCHAR(32)"),
+    ("leaves", "last_checked_at DATETIME"),
 ]
 
 

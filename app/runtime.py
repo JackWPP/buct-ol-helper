@@ -51,6 +51,9 @@ class Runtime:
         self._engine_was_running = False
         self._expired_marked_at = 0.0
         self._had_session = False
+        # 是否已经确认会话失效。仅凭本地还有 sessionid cookie 不能说明登录有效：
+        # 平台会让 cookie 留着但所有接口返回 401（或进度接口 200 + {}）。
+        self._session_invalid = False
         self._last_report_snapshot: tuple | None = None
 
     # ------------------------------------------------------------------
@@ -62,6 +65,8 @@ class Runtime:
         self.settings.load()
         acct = get_or_create_account(self.base_url, self.cfg["account"].get("name") or "我的账号")
         self.account_id = acct.id
+        # 上次已经确认过期的账号，启动后在 check_session 重新确认前先按未登录处理
+        self._session_invalid = acct.status == "expired"
         if acct.session_json:
             try:
                 self.client.session = AccountSession.from_dict(json.loads(acct.session_json))
@@ -86,7 +91,7 @@ class Runtime:
         log_event(
             "info",
             "system",
-            f"服务已启动（{self.base_url}，登录状态：{'已登录' if self.client.session.cookies.get('sessionid') else '未登录'}）",
+            f"服务已启动（{self.base_url}，登录状态：{'已登录' if self.logged_in else '未登录/待校验'}）",
         )
         self._bg_task = asyncio.create_task(self._background())
 
@@ -208,10 +213,10 @@ class Runtime:
 
     @property
     def logged_in(self) -> bool:
-        return bool(self.client.session.cookies.get("sessionid"))
+        return bool(self.client.session.cookies.get("sessionid")) and not self._session_invalid
 
     async def check_session(self) -> bool | None:
-        if not self.logged_in:
+        if not self.client.session.cookies.get("sessionid"):
             self._set_account_status("logged_out")
             return False
         try:
@@ -223,18 +228,22 @@ class Runtime:
             return None  # 网络问题，保持原状态
         ok = isinstance(basic, dict) and basic.get("code") == 0
         if ok:
+            self._session_invalid = False
+            self._had_session = True
             self._set_account_status("active")
             return True
         await self._on_session_expired()
         return False
 
     async def _on_session_expired(self) -> None:
-        was_logged_in = self._had_session
-        if not was_logged_in:
+        had_cookie = bool(self.client.session.cookies.get("sessionid"))
+        self._session_invalid = True
+        self._had_session = False
+        if not had_cookie:
             self._set_account_status("logged_out")
             return
-        self._had_session = False
         if time.time() - self._expired_marked_at < 1800:
+            self._set_account_status("expired")
             return
         self._expired_marked_at = time.time()
         self._engine_was_running = self.manager.running or bool(self.manager.course_tasks)
@@ -341,6 +350,7 @@ class Runtime:
 
         self._expired_marked_at = 0.0
         self._had_session = True
+        self._session_invalid = False
         await self.notifier.notify(
             "login",
             "雨课堂登录成功",
@@ -390,6 +400,8 @@ class Runtime:
     async def logout(self) -> None:
         await self.manager.stop()
         self.client.session = AccountSession(self.base_url)
+        self._session_invalid = False
+        self._had_session = False
         with db_session() as s:
             acct = s.get(Account, self.account_id) if self.account_id else None
             if acct is not None:

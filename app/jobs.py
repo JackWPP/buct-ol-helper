@@ -5,7 +5,7 @@ import asyncio
 import time as time_module
 from datetime import datetime
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from .db import db_session, log_event
 from .engine.manager import refresh_course_stats
@@ -187,13 +187,31 @@ async def refresh_progress(runtime, course_id: int | None = None) -> dict:
     """刷新平台上记录的视频进度（以平台数据为准回填）。
 
     策略：
-    1. 先补充未知时长（有界数量，顺带识别非视频内容）；
-    2. 再核对"已经动过"的叶子（学习中/已完成/失败/有进度）的进度；
-       —— 从未开始过的叶子不在这里查询，观看前 Worker 会单独核对，避免几百次无效请求。
+    1. 先用 basic-info 校验会话：登录失效时进度接口会返回 HTTP 200 + {}，
+       只看“请求没抛异常”会把 200 个空响应误记成核对成功；
+    2. 先补充未知时长（有界数量，顺带识别非视频内容）；
+    3. 再核对"已经动过"的叶子（学习中/已完成/失败/有进度）的进度；
+       —— 从未开始过的叶子不在这里查询，观看前 Worker 会单独核对，避免几百次无效请求；
+       —— 按 last_checked_at 轮转，候选超过单轮上限时也能覆盖到全部叶子。
     """
     client = runtime.client
     log_event("info", "sync", "开始刷新平台进度…")
-    result = {"checked": 0, "completed": 0, "updated": 0, "errors": 0, "enriched": 0}
+    result = {
+        "checked": 0,
+        "completed": 0,
+        "updated": 0,
+        "errors": 0,
+        "enriched": 0,
+        "no_data": 0,
+        "reverted": 0,
+    }
+
+    # 0) 会话校验：长跑任务里会话也可能中途失效，但至少开跑前要有一次可信的确认。
+    session_ok = await runtime.check_session()
+    if session_ok is False:
+        raise SessionExpired("会话已失效，请重新登录")
+    if session_ok is None:
+        raise ApiError("会话校验失败（网络异常），跳过本次进度刷新")
 
     # 1) 先补时长
     result["enriched"] = await _enrich_durations(runtime, course_id)
@@ -207,8 +225,13 @@ async def refresh_progress(runtime, course_id: int | None = None) -> dict:
                 Course.account_id == runtime.account_id,
                 Leaf.kind.in_(("video", "unknown")),
                 Leaf.duration.is_not(None),
+                or_(
+                    Leaf.status.in_(("watching", "done", "failed")),
+                    Leaf.progress > 0,
+                    Leaf.watched_seconds > 0,
+                ),
             )
-            .order_by(Leaf.last_progress_at.is_(None).desc(), Leaf.last_progress_at.asc())
+            .order_by(Leaf.last_checked_at.is_(None).desc(), Leaf.last_checked_at.asc(), Leaf.id.asc())
             .limit(PROGRESS_CHECK_LIMIT)
         )
         if course_id is not None:
@@ -226,11 +249,11 @@ async def refresh_progress(runtime, course_id: int | None = None) -> dict:
                 "classroom_id": course.classroom_id,
             }
             for leaf, course in rows
-            if leaf.status in ("watching", "done", "failed") or (leaf.progress or 0) > 0 or (leaf.watched_seconds or 0) > 0
         ]
 
     user_default = client.session.user_id
     touched_courses: set[int] = set()
+    checked_at = datetime.now()
 
     for snap in snapshots:
         user_id = snap["platform_user_id"] or user_default
@@ -246,13 +269,16 @@ async def refresh_progress(runtime, course_id: int | None = None) -> dict:
             result["errors"] += 1
             continue
         result["checked"] += 1
-        if not prog:
-            continue
         with db_session() as s:
             leaf = s.get(Leaf, snap["leaf_db_id"])
             if leaf is None:
                 continue
+            leaf.last_checked_at = checked_at
             changed = False
+            if not prog:
+                # 会话有效但平台没有这条记录：不能当作“核对通过”。
+                result["no_data"] += 1
+                continue
             if prog.get("video_length") and not leaf.duration:
                 leaf.duration = float(prog["video_length"])
                 changed = True
@@ -264,13 +290,19 @@ async def refresh_progress(runtime, course_id: int | None = None) -> dict:
                 if leaf.duration:
                     leaf.watched_seconds = leaf.duration
                 changed = True
-            elif abs((leaf.progress or 0) - prog["rate"]) > 0.005:
-                leaf.progress = prog["rate"]
-                if prog.get("watch_length"):
-                    leaf.watched_seconds = round(float(prog["watch_length"]))
-                elif leaf.duration:
-                    leaf.watched_seconds = round(leaf.duration * prog["rate"])
-                changed = True
+            else:
+                if leaf.status == "done":
+                    # 平台显示还没看完：撤销本地完成标记，避免“看起来 100%”的假象。
+                    leaf.status = "pending"
+                    result["reverted"] += 1
+                    changed = True
+                if abs((leaf.progress or 0) - prog["rate"]) > 0.005:
+                    leaf.progress = prog["rate"]
+                    if prog.get("watch_length"):
+                        leaf.watched_seconds = round(float(prog["watch_length"]))
+                    elif leaf.duration:
+                        leaf.watched_seconds = round(leaf.duration * prog["rate"])
+                    changed = True
             if changed:
                 result["updated"] += 1
                 touched_courses.add(leaf.course_id)
@@ -278,11 +310,18 @@ async def refresh_progress(runtime, course_id: int | None = None) -> dict:
     for cid in touched_courses:
         refresh_course_stats(cid)
 
-    log_event(
-        "success",
-        "sync",
-        f"进度刷新完成：补全时长 {result['enriched']} 个，核对 {result['checked']} 个，新增完成 {result['completed']} 个",
+    msg = (
+        f"进度刷新完成：补全时长 {result['enriched']} 个，核对 {result['checked']} 个，"
+        f"新增完成 {result['completed']} 个"
     )
+    if result["reverted"]:
+        msg += f"，平台显示未完成而回退 {result['reverted']} 个"
+    if result["no_data"]:
+        msg += f"，{result['no_data']} 个平台无进度记录（未核实）"
+    if result["errors"]:
+        msg += f"，{result['errors']} 个请求失败"
+    level = "success" if not (result["no_data"] or result["reverted"] or result["errors"]) else "warning"
+    log_event(level, "sync", msg)
     return result
 
 
