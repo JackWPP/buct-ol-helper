@@ -144,9 +144,10 @@ class VideoWorker:
             return FAILED
 
         if not info:
-            self._update_leaf(kind="other", status=SKIPPED, error_msg="非视频内容（无叶子信息）")
-            log_event("info", "watch", f"跳过非视频内容：{leaf['title'][:60]}")
-            return SKIPPED
+            # 拿不到叶子信息是临时失败，不能当成"非视频"永久跳过（否则之后 sync 也救不回来）
+            self._update_leaf(status=FAILED, error_msg="获取视频信息失败（平台无返回）")
+            log_event("warning", "watch", f"获取视频信息失败（平台无返回）：{leaf['title'][:60]}")
+            return FAILED
 
         fields = extract_leaf_fields(info)
         if not fields["is_video"]:

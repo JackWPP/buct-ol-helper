@@ -155,6 +155,14 @@ async def sync_courses(runtime) -> dict:
                         if kind == "other" and leaf.status in ("pending", "failed", "watching"):
                             leaf.status = "skipped"
                             leaf.error_msg = skip_msg
+                        elif (
+                            kind == "video"
+                            and leaf.status == "skipped"
+                            and leaf.error_msg != "手动跳过"
+                        ):
+                            # 之前拿不到叶子信息被误标"非视频"的，平台明确是视频就恢复成待刷
+                            leaf.status = "pending"
+                            leaf.error_msg = None
                     if duration and not leaf.duration:
                         leaf.duration = duration
             result["courses"] += 1
