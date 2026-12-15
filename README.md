@@ -315,9 +315,22 @@ uv run python -m app.cli setup --client all --url http://127.0.0.1:8765 --token 
 
 所有命令都支持 `--json`（放在子命令前或后都可以），方便程序与 Agent 解析。服务地址可用 `--url/--token`、环境变量 `YKT_URL/YKT_TOKEN` 或 `~/.ykt-helper/config.json` 指定。
 
+内容命令（`ykt content ...`，详见下文第 4 节）：
+
+| 命令 | 说明 |
+| --- | --- |
+| `ykt content export [--out FILE] [--summary-only] [--types ...]` | 导出作业 / 讨论 / 阅读 / 考试（题面已解码）及完成状态 |
+| `ykt content overview` | 只要完成情况汇总（不返回逐题内容） |
+| `ykt content homework-submit --answers answers.json [--dry-run]` | 批量提交作业答案，已提交的题自动跳过 |
+| `ykt content discussion-reply --items replies.json` | 批量回复讨论，已回复的自动跳过 |
+| `ykt content reading-mark [--leaf-pks 1,2]` | 把推荐阅读标记为已完成（默认全部未完成） |
+| `ykt content exam-status [--exam-id ID]` | 查看考试状态与成绩（若已公布） |
+| `ykt content exam-start EXAM_ID` | 开卷并返回题目（开卷后开始计时） |
+| `ykt content exam-submit EXAM_ID --answers answers.json` | 提交试卷并回查结果 |
+
 ### 3. MCP 工具
 
-`ykt_` 前缀，共 19 个：`ykt_status`、`ykt_live`、`ykt_list_courses`、`ykt_list_leaves`、`ykt_get_logs`、`ykt_sync_courses`、`ykt_enable_network_courses`、`ykt_start`、`ykt_stop`、`ykt_course_action`、`ykt_leaf_action`、`ykt_progress_report`、`ykt_refresh_progress`、`ykt_get_settings`、`ykt_update_settings`、`ykt_login_status`、`ykt_login_qr`、`ykt_login_with_cookie`，以及兜底的 `ykt_cli`。
+`ykt_` 前缀，共 27 个。视频与系统类（19 个）：`ykt_status`、`ykt_live`、`ykt_list_courses`、`ykt_list_leaves`、`ykt_get_logs`、`ykt_sync_courses`、`ykt_enable_network_courses`、`ykt_start`、`ykt_stop`、`ykt_course_action`、`ykt_leaf_action`、`ykt_progress_report`、`ykt_refresh_progress`、`ykt_get_settings`、`ykt_update_settings`、`ykt_login_status`、`ykt_login_qr`、`ykt_login_with_cookie`，以及兜底的 `ykt_cli`。内容类（8 个）：`ykt_content_overview`、`ykt_content_export`、`ykt_content_homework_submit`、`ykt_content_discussion_reply`、`ykt_content_reading_mark`、`ykt_content_exam_status`、`ykt_content_exam_start`、`ykt_content_exam_submit`。
 
 与 Agent 对话示例：
 
@@ -331,21 +344,44 @@ uv run python -m app.cli setup --client all --url http://127.0.0.1:8765 --token 
 
 ### 4. Agent 驱动的课程内容能力（作业 / 讨论 / 阅读 / 考试）
 
-刷课引擎只自动处理视频章节；作业、讨论、阅读、考试等非视频内容可以由 **Agent 驱动** 完成：Agent 通过 `ykt` CLI / MCP 拿到课程、章节与登录会话，再调用平台接口读题、作答、提交并回查结果。本项目把这条链路作为「Agent 能力边界」的一部分进行探索与验证——它不是替代学生思考的捷径，而是一套可审计的自动化流程：每道题有作答依据、每次提交有回执、交卷后有逐题校验。
+刷课引擎只自动处理视频章节；作业、讨论、推荐阅读、考试等非视频内容由 **Agent 驱动**：Agent 通过 `ykt content ...`（或 8 个 `ykt_content_*` MCP 工具）导出题目与完成状态、作答、批量提交并回查。题目里用私有字体渲染的乱码由服务端自动解码成明文，Agent 拿到的就是可读题面。
 
-| 内容类型 | 流程要点 |
+这是本项目作为「Agent 能力边界」探索的一部分：每道题有作答依据、每次提交有回执、交卷后有逐题校验。它不是替代学生思考的捷径，请遵守学校与平台的学术规范。
+
+**标准流程（CLI 示例）**
+
+```bash
+ykt doctor                                   # 先确认服务/登录正常
+ykt --json content overview                  # 1. 看还有多少没完成
+ykt content export --out /tmp/content.json   # 2. 导出题目、讨论主题、阅读与考试
+#    3. Agent 读取 /tmp/content.json 作答，写出 answers.json / replies.json
+ykt --json content homework-submit --answers answers.json --dry-run   # 4. 先校验格式
+ykt --json content homework-submit --answers answers.json             # 5. 提交并记录 is_right/my_score
+ykt --json content discussion-reply --items replies.json
+ykt --json content reading-mark
+ykt --json content exam-status
+ykt --json content exam-start <exam_id> > /tmp/exam.json              # 6. 开卷并导出题目（开始计时）
+ykt --json content exam-submit <exam_id> --answers exam_answers.json  # 7. 交卷并回查
+ykt content overview                         # 8. 回查汇总
+```
+
+`--json` 输出完整结构，不加 `--json` 时是给人看的摘要。作业答案格式：单选题 `"A"`，多选题 `["A","B"]` 或 `"AB"`，判断题 `"true"` / `"false"`（也接受 `true` / `false`、`正确` / `错误`）。
+
+| 内容类型 | 工具流程与平台行为 |
 | --- | --- |
-| 作业 | `get_exercise_list` 读取整套题目 → 逐题作答 → `problem_apply` 提交 → 记录 `is_right` / `my_score` |
-| 讨论 | 按讨论主题生成回复 → `POST /v/discussion/v2/comment/` 发表 → 校验提交成功 |
-| 推荐阅读 | `user_article_finish_status` 查询 → `user_article_finish` 标记完成 |
-| 考试 | `POST /v/exam/gen_token` 取 token 进入考场 → `start_paper` 开考 → `show_paper` 读题 → `answer_problem` 逐题作答 → `submit_paper` 交卷 → 回查 `problem_results` / `cover` |
+| 作业 | `content export` 解码全部题面 → Agent 作答 → `homework-submit`（服务端 `problem_apply`）→ 记录 `is_right` / `my_score`；**每题只有一次机会**，`my_count>0` 视为已提交并自动跳过 |
+| 讨论 | `content export` 拿讨论主题 → Agent 撰写回复 → `discussion-reply`（`/v/discussion/v2/comment/`）→ 用 `student/comment/status` 回查完成态；已回复的自动跳过（平台 `user_comment_num` 恒为 0，不作为判据） |
+| 推荐阅读 | `content export` 列出未完成阅读 → `reading-mark` 调 `user_article_finish`，幂等 |
+| 考试 | `exam-status` 探测状态（`submitted` = 已交卷，`status=4` 待批）→ `exam-start` 开卷取题（**开始计时**）→ Agent 作答 → `exam-submit`（内部 `answer_problem` 逐题作答 → `submit_paper` → 回查 `problem_results` / `cover`） |
 
 实测得到的实现要点：
 
-- **字体反爬**：平台把题目文字渲染成私有字体（页面显示为乱码）。离线收集 20 个字体文件的字形后，882 个字符构成一一映射；按 bbox 归一化做视觉匹配（最低相似度 0.77）即可还原题目文本。
-- **写接口限速**：约 20 次 / 分钟，超出返回 `请求超过了限速` 与等待秒数；批量操作要用滚动窗口节流，并等待重试。
-- **考试**：每题只有一次提交机会；交卷后 `status=4` 表示已提交待批。`show_score` / `show_answer` 为 false 时，成绩需等教师开放后才能查看。
-- **边界**：以上链路依赖平台接口现状，平台改版可能失效；作答质量取决于 Agent 的推理能力（题库匹配、主观判断存在不确定性），请保留不确定项标注并遵守学校与平台的学术规范。
+- **字体反爬已内置**：平台把题目文字渲染成私有字体（页面显示为乱码）。20 个字体文件的 882 个字符构成一一映射，按 bbox 归一化做视觉匹配（最低相似度 0.77）即可还原题目文本；参考向量随包内置（`app/yuketang/assets/font_ref.npz`，约 0.7MB），导出时自动下载并缓存字体、解码题面。
+- **写接口限速**：约 20 次 / 分钟，超出返回 `请求超过了限速` 与等待秒数；服务端作业提交按 61 秒 18 次的滚动窗口限速，遇到限速自动等待重试。所有写操作幂等：已提交 / 已回复 / 已完成的会跳过，不会重复提交。
+- **考试**：每题只有一次提交机会；交卷后 `status=4` 表示已提交待批。`show_score` / `show_answer` 为 false 时成绩需等教师开放后才能查看；平台未发布的模拟考会显示 `unpublished` 并跳过。开卷即计时，**开考前先向用户确认**。
+- **边界**：以上链路依赖平台接口现状，平台改版可能失效；作答质量取决于 Agent 的推理能力（题库匹配、主观判断存在不确定性），请保留不确定项标注并遵守学校与平台的学术规范。仅支持判断 / 单选 / 多选题自动提交，其余题型会返回 `invalid` 而不提交。
+
+一条命令即可把 skill、CLI 与 MCP 工具（含上述内容工具）配置给 Codex / Claude Code / WorkBuddy：`ykt setup --client all`。
 
 ## 桌面客户端（Electron）· 开箱即用
 

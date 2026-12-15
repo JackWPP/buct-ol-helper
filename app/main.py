@@ -11,6 +11,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__
+from .api.content_routes import router as content_router
 from .api.routes import router as api_router
 from .runtime import Runtime
 
@@ -108,6 +109,7 @@ async def login_submit(request: Request):
 
 
 app.include_router(api_router, prefix="/api")
+app.include_router(content_router, prefix="/api")
 if WEB_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
 

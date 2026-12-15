@@ -358,6 +358,208 @@ def cmd_mcp_print(args) -> int:
 # ----------------------------------------------------------------------
 
 
+# ----------------------------------------------------------------------
+# 内容（作业 / 讨论 / 阅读 / 考试）
+# ----------------------------------------------------------------------
+
+
+def _load_json_arg(value: str | None) -> Any:
+    """解析 JSON 参数：可以是文件路径（- 表示 stdin）、也可以是内联 JSON。"""
+    if value is None:
+        raise ServiceError("缺少 JSON 参数（--answers / --items）")
+    text = value.strip()
+    if text.startswith("{") or text.startswith("["):
+        raw = text
+    elif text == "-":
+        raw = sys.stdin.read()
+    else:
+        p = Path(text).expanduser()
+        try:
+            raw = p.read_text(encoding="utf-8")
+        except OSError as e:
+            raise ServiceError(f"无法读取文件 {p}：{e}") from e
+    try:
+        return json.loads(raw)
+    except Exception as e:  # noqa: BLE001
+        raise ServiceError(f"JSON 解析失败：{e}") from e
+
+
+def _as_answers(data: Any) -> dict:
+    if isinstance(data, dict) and isinstance(data.get("answers"), dict):
+        return data["answers"]
+    if isinstance(data, dict):
+        return data
+    raise ServiceError('answers 必须是 JSON 对象（problem_id -> 答案）')
+
+
+def human_content_summary(s: dict) -> str:
+    h = s.get("homework") or {}
+    d = s.get("discussions") or {}
+    r = s.get("readings") or {}
+    e = s.get("exams") or {}
+    lines = [
+        f"作业：已提交 {h.get('submitted', 0)}/{h.get('problems', 0)} 题，剩余 {h.get('remaining', 0)} 题；"
+        f"完成 {h.get('completed_leaves', 0)}/{h.get('leaves', 0)} 套；得分 {h.get('score', 0)}/{h.get('max_score', 0)}",
+        f"讨论：已回复 {d.get('replied', 0)}/{d.get('leaves', 0)}，未回复 {len(d.get('unreplied') or [])}",
+        f"阅读：已完成 {r.get('finished', 0)}/{r.get('leaves', 0)}，未完成 {len(r.get('unfinished') or [])}",
+        f"考试：已交卷 {e.get('submitted', 0)}/{e.get('leaves', 0)}，未交卷 {len(e.get('not_submitted') or [])}，"
+        f"未发布 {len(e.get('unpublished') or [])}，错误 {len(e.get('error') or [])}",
+    ]
+    errs = s.get("errors") or []
+    if errs:
+        lines.append(f"错误 {len(errs)} 条（详见 JSON 的 errors）")
+    return "\n".join(lines)
+
+
+def _answers_summary_text(data: dict, kind: str) -> str:
+    s = data.get("summary") or {}
+    return (
+        f"{kind}：请求 {s.get('requested', 0)}，成功 {s.get('ok', 0)}，已处理 {s.get('already', 0)}，"
+        f"无效 {s.get('invalid', 0)}，缺失 {s.get('missing', 0)}，错误 {s.get('error', 0)}"
+    )
+
+
+def _exam_questions_text(data: dict) -> str:
+    lines = [f"{data.get('title') or ''}（exam_id={data.get('exam_id')}）状态：{data.get('status')}"]
+    meta = []
+    if data.get("limit"):
+        meta.append(f"限时 {int(data['limit']) // 60} 分钟")
+    if data.get("deadline"):
+        meta.append(f"截止 {data['deadline']}")
+    if data.get("total_score") is not None:
+        meta.append(f"总分 {data['total_score']}")
+    meta.append(f"{data.get('problem_count', 0)} 题")
+    lines.append("，".join(meta))
+    if data.get("message"):
+        lines.append(f"提示：{data['message']}")
+    for q in data.get("questions") or []:
+        lines.append(f"\n[{q.get('index')}] {q.get('type')}（{q.get('score')} 分，problem_id={q.get('problem_id')}）")
+        lines.append(q.get("body") or "")
+        for o in q.get("options") or []:
+            lines.append(f"  {o.get('key')}. {o.get('text')}")
+    if data.get("status") == "submitted" and not data.get("questions"):
+        lines.append("已交卷（本地没有题目缓存）。")
+    return "\n".join(lines)
+
+
+def _exam_result_text(data: dict) -> str:
+    parts = [f"考试 {data.get('exam_id')}: {data.get('status')}"]
+    if data.get("submitted_count") is not None:
+        parts.append(f"提交 {data.get('submitted_count')} 题")
+    if data.get("grade") is not None:
+        parts.append(f"成绩 {data.get('grade')}")
+    if data.get("message"):
+        parts.append(str(data["message"]))
+    rs = data.get("results_summary") or {}
+    if rs.get("correct_count") is not None:
+        parts.append(f"正确 {rs.get('correct_count')}/{rs.get('problem_count')}")
+    return "，".join(parts)
+
+
+def cmd_content(args, client: ServiceClient) -> int:
+    act = args.content_action
+    if act == "export":
+        probe = False if getattr(args, "no_probe_exams", False) else None
+        try:
+            data = client.content_export(
+                raw=args.raw,
+                summary_only=args.summary_only,
+                course_id=args.course_id,
+                types=args.types,
+                probe_exams=probe,
+            )
+        except Exception as e:  # noqa: BLE001
+            if args.timeout and "超时" in str(e):
+                raise ServiceError(f"{e}（可用 --timeout 秒数放宽）") from e
+            raise
+        if args.out:
+            out = Path(args.out).expanduser()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+        if args.json and not args.out:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        elif args.json and args.out:
+            print(json.dumps({"saved": str(args.out), "generated_at": data.get("generated_at"), "summary": data.get("summary")}, ensure_ascii=False, indent=2))
+        elif args.summary_only:
+            print(human_content_summary(data.get("summary") or {}))
+        elif args.out:
+            print(human_content_summary(data.get("summary") or {}) + f"\n完整内容已保存到 {args.out}")
+        else:
+            print(human_content_summary(data.get("summary") or {}))
+            print("（完整内容请加 --out /tmp/content.json 保存，或加 --json 直接打印）")
+        return 0
+
+    if act == "overview":
+        data = client.content_overview()
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            print(f"生成时间：{data.get('generated_at')}")
+            print(human_content_summary(data.get("summary") or {}))
+        return 0
+
+    if act == "homework-submit":
+        answers = _as_answers(_load_json_arg(args.answers))
+        data = client.content_homework_submit(answers, dry_run=args.dry_run)
+        emit(args, data, _answers_summary_text(data, "作业提交" + ("（演练）" if args.dry_run else "")))
+        return 0
+
+    if act == "discussion-reply":
+        items = _load_json_arg(args.items)
+        if isinstance(items, dict) and isinstance(items.get("items"), list):
+            items = items["items"]
+        if not isinstance(items, list):
+            raise ServiceError('items 必须是列表，形如 [{"leaf_pk": 54, "text": "回复内容"}]')
+        data = client.content_discussion_reply(items)
+        emit(args, data, _answers_summary_text(data, "讨论回复"))
+        return 0
+
+    if act == "reading-mark":
+        pks = None
+        if args.leaf_pks:
+            try:
+                pks = [int(x) for x in str(args.leaf_pks).replace("，", ",").split(",") if x.strip()]
+            except ValueError as e:
+                raise ServiceError("--leaf-pks 必须是逗号分隔的整数") from e
+        data = client.content_reading_mark(pks)
+        emit(args, data, _answers_summary_text(data, "阅读标记"))
+        return 0
+
+    if act == "exam-status":
+        data = client.content_exam_status(args.exam_id)
+        exams = data.get("exams") or []
+        if args.json:
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+        else:
+            if not exams:
+                print("没有找到考试（exam_id 可能不正确）")
+            for e in exams:
+                grade = e.get("grade")
+                extra = ""
+                if e.get("status") == "submitted":
+                    extra = f" 成绩 {grade}" if grade is not None else "（成绩未发布）"
+                print(
+                    f"- {e.get('course_name', '')} / {e.get('title', '')}  exam_id={e.get('exam_id', '')}  "
+                    f"leaf_pk={e.get('leaf_pk', '')}  状态={e.get('status', '')}{extra}"
+                )
+                if e.get("message"):
+                    print(f"    提示：{e['message']}")
+        return 0
+
+    if act == "exam-start":
+        data = client.content_exam_start(args.exam_id)
+        emit(args, data, _exam_questions_text(data))
+        return 0
+
+    if act == "exam-submit":
+        answers = _as_answers(_load_json_arg(args.answers))
+        data = client.content_exam_submit(args.exam_id, answers)
+        emit(args, data, _exam_result_text(data))
+        return 0
+
+    raise ServiceError(f"未知的 content 子命令：{act}")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ykt", description="雨课堂网课助手命令行（人和 Agent 通用）")
     p.add_argument("--url", help="服务地址（默认取 YKT_URL 或 ~/.ykt-helper/config.json）")
@@ -444,6 +646,53 @@ def build_parser() -> argparse.ArgumentParser:
 
     add("probe", "接口诊断").set_defaults(func=_probe, needs_client=True)
     add("auth-check", "校验登录态").set_defaults(func=_auth_check, needs_client=True)
+
+    # ---- 内容：作业 / 讨论 / 阅读 / 考试 ----
+    sp = add("content", "课程内容：作业 / 讨论 / 阅读 / 考试")
+    csub = sp.add_subparsers(dest="content_action", required=True)
+
+    def cadd(name: str, help_text: str) -> argparse.ArgumentParser:
+        cp = csub.add_parser(name, parents=[common], help=help_text)
+        cp.set_defaults(func=cmd_content, needs_client=True)
+        return cp
+
+    cp = cadd("export", "导出作业/讨论/阅读/考试及完成状态（含字体解码后的题面）")
+    cp.add_argument("--raw", action="store_true", help="附带平台原始字段（排队/调试用）")
+    cp.add_argument("--summary-only", action="store_true", help="只输出状态汇总")
+    cp.add_argument("--course-id", type=int, default=None, help="只导出某门课程（本地 course id）")
+    cp.add_argument("--types", default=None, help="只导出某些类型，逗号分隔：homework,discussion,reading,exam")
+    cp.add_argument("--no-probe-exams", action="store_true", help="不调用平台探测考试状态")
+    cp.add_argument("--out", default=None, help="把完整 JSON 保存到文件")
+    cp.add_argument("--timeout", type=float, default=900.0, help="请求服务超时秒数（默认 900）")
+
+    cp = cadd("overview", "只查看作业/讨论/阅读/考试的完成汇总")
+    cp.add_argument("--timeout", type=float, default=1800.0, help="请求服务超时秒数（默认 1800）")
+
+    cp = cadd("homework-submit", "批量提交作业答案（已提交的题自动跳过，幂等）")
+    cp.add_argument("--answers", required=True, help="JSON 文件或内联 JSON：{problem_id: answer}")
+    cp.add_argument("--dry-run", action="store_true", help="只校验答案格式，不真正提交")
+    cp.add_argument("--timeout", type=float, default=2400.0, help="请求服务超时秒数（默认 2400）")
+
+    cp = cadd("discussion-reply", "批量回复讨论（已回复的自动跳过，幂等）")
+    cp.add_argument("--items", required=True, help='JSON 文件或内联 JSON：[{"leaf_pk": 54, "text": "..."}]')
+    cp.add_argument("--timeout", type=float, default=900.0, help="请求服务超时秒数")
+
+    cp = cadd("reading-mark", "把推荐阅读标记为已完成（幂等；默认全部未完成）")
+    cp.add_argument("--leaf-pks", default=None, help="只处理这些 leaf_pk，逗号分隔")
+    cp.add_argument("--timeout", type=float, default=300.0, help="请求服务超时秒数")
+
+    cp = cadd("exam-status", "查看考试状态（是否已交卷 / 成绩）")
+    cp.add_argument("--exam-id", default=None, help="只查看某场考试（exam_id = leaf_type_id）")
+    cp.add_argument("--timeout", type=float, default=300.0, help="请求服务超时秒数")
+
+    cp = cadd("exam-start", "开始一场考试并返回试题（已交卷的不会重复开卷）")
+    cp.add_argument("exam_id", help="考试 exam_id（= leaf_type_id，来自 content export 的考试条目）")
+    cp.add_argument("--timeout", type=float, default=300.0, help="请求服务超时秒数")
+
+    cp = cadd("exam-submit", "交卷（必须答全且格式正确，自动 answer_problem → submit_paper → 回查）")
+    cp.add_argument("exam_id", help="考试 exam_id")
+    cp.add_argument("--answers", required=True, help="JSON 文件或内联 JSON：{problem_id: answer}")
+    cp.add_argument("--timeout", type=float, default=600.0, help="请求服务超时秒数")
     return p
 
 

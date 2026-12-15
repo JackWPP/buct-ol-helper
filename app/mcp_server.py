@@ -23,9 +23,14 @@ except ImportError:  # pragma: no cover - mcp 1.x
     from mcp.server.fastmcp import FastMCP as _Server  # type: ignore
 
 _INSTRUCTIONS = (
-    "雨课堂网课助手：查询/托管雨课堂网课进度。"
-    "常用流程：ykt_status 看状态 → ykt_sync_courses 同步 → ykt_enable_network_courses 只勾选网络课程 "
-    "→ ykt_start 开始 → ykt_live 观察。纪律：不要擅自调高倍速/并发；作业与考试需用户手动完成。"
+    "雨课堂网课助手：查询/托管雨课堂网课进度，并可驱动完成作业、讨论、推荐阅读与考试。"
+    "视频：ykt_status → ykt_sync_courses → ykt_enable_network_courses → ykt_start → ykt_live 观察。"
+    "内容：ykt_content_overview 看完成汇总 → ykt_content_export 导出题面/讨论/阅读/考试（保存到文件，返回路径与摘要）"
+    " → Agent 作答/撰写 → ykt_content_homework_submit（作业每题只有 1 次机会，先 dry_run=True 校验，"
+    "分批 ≤40 题以免 MCP 超时）/ ykt_content_discussion_reply / ykt_content_reading_mark / "
+    "ykt_content_exam_start → ykt_content_exam_submit。"
+    "所有写操作幂等：已提交/已回复/已完成的会跳过；考试开卷后计时，须先向用户确认时间再 start/exam submit。"
+    "作业与考试答案由 Agent 自行推断，不确定的题不要猜。纪律：不要擅自调高倍速/并发。"
 )
 try:
     mcp = _Server(name="ykt-helper", title="雨课堂网课助手", instructions=_INSTRUCTIONS)
@@ -334,6 +339,195 @@ def ykt_login_with_cookie(cookie: str) -> str:
         data = _client().import_cookie(cookie)
         user = data.get("user") or {}
         return f"导入成功，已登录：{user.get('display_name') or user.get('user_id')}"
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+# ----------------------------------------------------------------------
+# 内容：作业 / 讨论 / 推荐阅读 / 考试
+# ----------------------------------------------------------------------
+
+
+def _content_json(value: object) -> str:
+    import json
+
+    return json.dumps(value, ensure_ascii=False)
+
+
+def _content_arg(value: str, name: str):
+    """MCP 工具的参数可以是 JSON 字符串，也可以是 JSON 文件路径。"""
+    import json
+    from pathlib import Path as _Path
+
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} 不能为空")
+    text = value.strip()
+    if text.startswith("{") or text.startswith("["):
+        return json.loads(text)
+    p = _Path(text).expanduser()
+    if p.exists():
+        return json.loads(p.read_text(encoding="utf-8"))
+    return json.loads(text)
+
+
+@mcp.tool()
+def ykt_content_overview() -> str:
+    """只查看作业 / 讨论 / 推荐阅读 / 考试的完成状态汇总（JSON）。
+
+    返回 summary：homework.submitted/problems/remaining、discussions.replied/leaves、
+    readings.finished/leaves、exams.submitted/leaves、未完成列表与 errors。
+    """
+    try:
+        return _content_json(_client().content_overview())
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+def ykt_content_export(
+    summary_only: bool = False,
+    course_id: int | None = None,
+    types: str = "",
+    raw: bool = False,
+    save_path: str = "",
+) -> str:
+    """导出作业题面（字体已解码为明文）/ 讨论主题 / 阅读 / 考试状态。
+
+    默认把完整结果保存到 ~/.ykt-helper/content-export.json（或 save_path），
+    返回 {"saved": 路径, "summary": {...}}；用文件读取工具读取 saved 文件里需要的部分。
+    summary_only=True 只返回汇总 JSON，不写文件。
+
+    Args:
+        summary_only: 只返回汇总（不落盘）
+        course_id: 只导出某门课（本地 course_pk）
+        types: 逗号分隔：homework,discussion,reading,exam；空 = 全部
+        raw: 附带平台原始字段
+        save_path: 自定义保存路径；空 = ~/.ykt-helper/content-export.json
+    """
+    try:
+        client = _client()
+        data = client.content_export(
+            raw=raw, summary_only=summary_only, course_id=course_id, types=types or None
+        )
+        if summary_only:
+            return _content_json(data)
+        p = Path(save_path).expanduser() if save_path else (Path.home() / ".ykt-helper" / "content-export.json")
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(_content_json(data), encoding="utf-8")
+        brief = {
+            "saved": str(p),
+            "generated_at": data.get("generated_at"),
+            "summary": data.get("summary"),
+            "top_keys": ["summary", "homework", "discussions", "readings", "exams"],
+        }
+        return _content_json(brief)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+def ykt_content_homework_submit(answers: str, dry_run: bool = False) -> str:
+    """批量提交作业答案（返回 JSON：summary + 每题 results）。已交的题自动跳过（already）。
+
+    answers 是 JSON 字符串或 JSON 文件路径：{"problem_id": "A"} /
+    {"多选题id": ["A","B"]} / {"判断题id": "true"}。题型支持 单选/多选/判断。
+    作业每题只有 1 次机会：先用 dry_run=True 验证格式与状态（返回 status=dry_run），
+    确认后再 dry_run=False 提交。建议每批 ≤40 题（限速 18 次/分钟，约 2 分钟/批）。
+    """
+    try:
+        ans = _content_arg(answers, "answers")
+        if not isinstance(ans, dict):
+            raise ValueError("answers 必须是 JSON 对象（problem_id -> 答案）")
+        data = _client().content_homework_submit(ans, dry_run=dry_run)
+        s = data.get("summary") or {}
+        head = (
+            f"作业提交：请求 {s.get('requested', 0)}，成功 {s.get('ok', 0)}，"
+            f"已提交 {s.get('already', 0)}，无效 {s.get('invalid', 0)}，缺失 {s.get('missing', 0)}，"
+            f"错误 {s.get('error', 0)}" + ("（dry_run 演练）" if dry_run else "")
+        )
+        return head + "\n" + _content_json(data)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+def ykt_content_discussion_reply(items: str) -> str:
+    """批量回复讨论（返回 JSON：summary + 每条 results）。已回复的会自动跳过（already）。
+
+    items 是 JSON 字符串或文件路径：[{"leaf_pk": 54, "text": "回复内容"}, ...]。
+    leaf_pk 来自 content export 的 discussions 条目（leaf_pk 是本地数据库叶子 id，不是 leaf_id）。
+    """
+    try:
+        its = _content_arg(items, "items")
+        if isinstance(its, dict) and isinstance(its.get("items"), list):
+            its = its["items"]
+        if not isinstance(its, list):
+            raise ValueError('items 必须是 JSON 列表：[{"leaf_pk": 54, "text": "..."}]')
+        return _content_json(_client().content_discussion_reply(its))
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+def ykt_content_reading_mark(leaf_pks: str = "") -> str:
+    """把推荐阅读标记为已完成（返回 JSON）。幂等，已完成的会跳过。
+
+    Args:
+        leaf_pks: 逗号分隔的 leaf_pk（来自 export 的 readings 条目）；留空 = 处理全部阅读
+    """
+    try:
+        pks = None
+        if leaf_pks and leaf_pks.strip():
+            pks = [int(x) for x in leaf_pks.replace("，", ",").split(",") if x.strip()]
+        return _content_json(_client().content_reading_mark(pks))
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+def ykt_content_exam_status(exam_id: str = "") -> str:
+    """查看考试状态（JSON）：submitted/not_submitted/unpublished/error、成绩、逐题结果。
+
+    Args:
+        exam_id: 只查看某场考试；空 = 全部考试（exam_id 来自 export 的 exams 条目）
+    """
+    try:
+        return _content_json(_client().content_exam_status(exam_id or None))
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+def ykt_content_exam_start(exam_id: str) -> str:
+    """开始一场考试并返回试题（JSON，字体已解码为明文）。已交卷的不会重新开卷。
+
+    注意：开卷后开始计时。开始前先向用户确认当前时间足够完成；先考确定能按时交的场次。
+    返回 status: in_progress（含 questions：problem_id/type/body/options/score）/
+    submitted / unpublished（未发布，无法开考）/ error。
+    """
+    try:
+        data = _client().content_exam_start(str(exam_id).strip())
+        return _content_json(data)
+    except Exception as e:  # noqa: BLE001
+        return _err(e)
+
+
+@mcp.tool()
+def ykt_content_exam_submit(exam_id: str, answers: str) -> str:
+    """交卷（JSON）。必须答全每一道题且格式正确，否则返回 status=invalid 且不提交任何内容。
+
+    answers 是 JSON 字符串或文件路径：{"problem_id": 答案}；
+    单选 "A"、多选 ["A","B"]、判断 "true"/"false"。
+    流程：answer_problem（每批 10 题）→ submit_paper → 回查 cover；
+    成功 status=submitted 并带 grade/status_code；若已交卷返回 already_submitted。
+    """
+    try:
+        ans = _content_arg(answers, "answers")
+        if isinstance(ans, dict) and isinstance(ans.get("answers"), dict):
+            ans = ans["answers"]
+        if not isinstance(ans, dict):
+            raise ValueError("answers 必须是 JSON 对象（problem_id -> 答案）")
+        return _content_json(_client().content_exam_submit(str(exam_id).strip(), ans))
     except Exception as e:  # noqa: BLE001
         return _err(e)
 

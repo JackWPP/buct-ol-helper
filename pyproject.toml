@@ -11,6 +11,9 @@ dependencies = [
     "PyYAML>=6.0",
     "python-multipart>=0.0.9",
     "mcp>=2.3.0",
+    "pillow>=10.0",
+    "numpy>=1.26",
+    "fonttools>=4.50",
 ]
 
 [tool.uv]
@@ -22,3 +25,6 @@ package = false
 name = "tuna"
 url = "https://pypi.tuna.tsinghua.edu.cn/simple"
 default = true
+
+[dependency-groups]
+dev = ["pytest>=8"]

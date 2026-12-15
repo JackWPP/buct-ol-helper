@@ -77,6 +77,7 @@ class ServiceClient:
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
         headers = kwargs.pop("headers", {}) or {}
+        timeout = kwargs.pop("timeout", self.timeout)
         if self.token:
             headers["X-Access-Token"] = self.token
         try:
@@ -84,7 +85,7 @@ class ServiceClient:
                 method,
                 f"{self.url}{path}",
                 headers=headers,
-                timeout=self.timeout,
+                timeout=timeout if timeout is not None else self.timeout,
                 **kwargs,
             )
         except httpx.ConnectError as e:
@@ -108,11 +109,17 @@ class ServiceClient:
         except Exception:
             return resp.text
 
-    def get(self, path: str, **params: Any) -> Any:
-        return self._request("GET", path, params={k: v for k, v in params.items() if v is not None})
+    def get(self, path: str, timeout: float | None = None, **params: Any) -> Any:
+        kwargs: dict[str, Any] = {"params": {k: v for k, v in params.items() if v is not None}}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        return self._request("GET", path, **kwargs)
 
-    def post(self, path: str, body: Any = None) -> Any:
-        return self._request("POST", path, json=body if body is not None else {})
+    def post(self, path: str, body: Any = None, timeout: float | None = None) -> Any:
+        kwargs: dict[str, Any] = {"json": body if body is not None else {}}
+        if timeout is not None:
+            kwargs["timeout"] = timeout
+        return self._request("POST", path, **kwargs)
 
     # ---------------- 业务封装 ----------------
 
@@ -187,6 +194,58 @@ class ServiceClient:
 
     def logout(self) -> dict:
         return self.post("/api/auth/logout")
+
+    # ---------------- 内容（作业 / 讨论 / 阅读 / 考试） ----------------
+    # 这些都是耗时操作（批量提交可能几分钟），单独放宽超时。
+
+    def content_export(
+        self,
+        *,
+        raw: bool = False,
+        summary_only: bool = False,
+        course_id: int | None = None,
+        types: str | None = None,
+        probe_exams: bool | None = None,
+        timeout: float = 900.0,
+    ) -> dict:
+        return self.get(
+            "/api/content/export",
+            timeout=timeout,
+            raw=raw if raw else None,
+            summary_only=summary_only if summary_only else None,
+            course_id=course_id,
+            types=types,
+            probe_exams=probe_exams,
+        )
+
+    def content_overview(self, timeout: float = 1800.0) -> dict:
+        return self.get("/api/content/overview", timeout=timeout)
+
+    def content_homework_submit(self, answers: dict, *, dry_run: bool = False, timeout: float = 2400.0) -> dict:
+        return self.post(
+            "/api/content/homework/submit",
+            {"answers": answers, "dry_run": bool(dry_run)},
+            timeout=timeout,
+        )
+
+    def content_discussion_reply(self, items: list, timeout: float = 900.0) -> dict:
+        return self.post("/api/content/discussion/reply", {"items": items}, timeout=timeout)
+
+    def content_reading_mark(self, leaf_pks: list[int] | None = None, timeout: float = 300.0) -> dict:
+        return self.post("/api/content/reading/mark", {"leaf_pks": leaf_pks}, timeout=timeout)
+
+    def content_exam_status(self, exam_id: str | None = None, timeout: float = 300.0) -> dict:
+        return self.get("/api/content/exam/status", timeout=timeout, exam_id=exam_id)
+
+    def content_exam_start(self, exam_id: str, timeout: float = 300.0) -> dict:
+        return self.post("/api/content/exam/start", {"exam_id": exam_id}, timeout=timeout)
+
+    def content_exam_submit(self, exam_id: str, answers: dict, timeout: float = 600.0) -> dict:
+        return self.post(
+            "/api/content/exam/submit",
+            {"exam_id": exam_id, "answers": answers},
+            timeout=timeout,
+        )
 
 
 def human_summary(overview: dict) -> str:
