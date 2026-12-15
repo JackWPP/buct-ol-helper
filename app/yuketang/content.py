@@ -4,8 +4,11 @@
 
 所有写操作都以平台状态为准，重复调用是幂等的：
 - 作业：``user.my_count > 0`` 视为已提交，不再重复提交（每题只有一次机会）；
-- 讨论：``/v/discussion/v2/student/comment/status/`` 返回 ``data: true`` 视为已回复
-  （平台讨论数据里的 ``user_comment_num`` 恒为 0，不能用来判断）；
+- 讨论：带 ``xtbz: ykt`` + ``classroom-id`` 头请求
+  ``/v/discussion/v2/student/comment/status/``，返回 ``data: true`` 视为已完成。
+  该头也决定评论归属的账号身份（云身份 vs mooc 身份），缺了它评论会记到错误
+  身份下、``leaf_info.finish`` 始终为 false；``user_comment_num`` 在
+  ``/v/discussion/v2/unit/discussion/`` 里恒为 0，不能用来判断；
 - 阅读：``finish == 1`` 视为已完成；
 - 考试：开卷会话（考试站 cookie / 试卷题目 / 交卷结果）持久化在
   ``data/content_state.json``；任何开卷前先看 cover，``status == 4`` 视为已交卷，
@@ -758,6 +761,7 @@ async def _get_discussion(client: YktClient, row: dict) -> dict | None:
             "topic_type": 4,
             "channel": "xt",
         },
+        extra_headers=client._video_headers(row["classroom_id"]),
     )
     data = payload.get("data") if isinstance(payload, dict) else None
     if isinstance(data, list):
@@ -766,7 +770,15 @@ async def _get_discussion(client: YktClient, row: dict) -> dict | None:
 
 
 async def _discussion_finished(client: YktClient, row: dict) -> bool:
-    """该讨论对本账号是否已计为完成（前端 get_forum_finish_status 同款接口）。"""
+    """该讨论在 mooc（xtbz=ykt）身份下是否已计为完成。
+
+    关键：同一账号在雨课堂有两个身份——默认 ``xtbz=cloud`` 头是云账号
+    （例如 user_id 42187229），加上 ``xtbz: ykt`` + ``classroom-id`` 后是
+    mooc 身份（例如 user_id 60995264）。``leaf_info.finish`` 与
+    ``student/comment/status`` 都按 mooc 身份统计；不带 ykt 头时 status
+    会对本账号之前用云身份发的评论返回 true，但 ``leaf_info.finish`` 仍是
+    false，学习进度也就没有完成。所以这里必须带 ykt 头查询。
+    """
     payload = await client._request(
         "GET",
         "/v/discussion/v2/student/comment/status/",
@@ -775,6 +787,7 @@ async def _discussion_finished(client: YktClient, row: dict) -> bool:
             "sku_id": row["sku_id"],
             "leaf_id": row["leaf_id"],
         },
+        extra_headers=client._video_headers(row["classroom_id"]),
     )
     if not isinstance(payload, dict):
         raise ApiError(f"讨论完成状态返回异常: {str(payload)[:200]}")
@@ -787,6 +800,8 @@ async def reply_discussions(client: YktClient, items: list[dict]) -> dict:
     ``items``: ``[{"leaf_pk": 54, "text": "回复内容"}]``。
     回复前先查 ``student/comment/status`` 判断是否已回复，回复后再查一次确认
     平台把这条讨论计为完成（``unit/discussion`` 的 ``user_comment_num`` 恒为 0）。
+    查询和发帖都必须带 ``xtbz: ykt`` + ``classroom-id`` 头（见
+    ``_discussion_finished``），否则评论会记到云身份下，学习进度不记完成。
     """
     if not isinstance(items, list) or not items:
         raise ContentError('items 不能为空，形如 [{"leaf_pk": 54, "text": "回复内容"}]')
@@ -861,6 +876,7 @@ async def reply_discussions(client: YktClient, items: list[dict]) -> dict:
                     "/v/discussion/v2/comment/",
                     json_body=body,
                     referer=f"{client.session.base_url}/pro/courselist",
+                    extra_headers=client._video_headers(row["classroom_id"]),
                     retries=0,
                 )
             except SessionExpired:

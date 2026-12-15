@@ -74,8 +74,9 @@ CLI 错误统一写到 stderr，形如 `错误：<原因>`，退出码 1（参�
 | --- | --- |
 | `错误：…HTTP 400：items 不能为空，形如 [{"leaf_pk": 54, "text": "回复内容"}]` | items 文件为空或不是列表（也接受 `{"items": [...]}`） |
 | 讨论 `status: "invalid"` | `error` 会说明：`leaf_pk` 不是整数 / 不在讨论叶子列表（用导出里的 `discussions[].leaf_pk`）/ `text` 为空 / `text` 超过 2000 字 |
-| 讨论 `status: "already"` | `student/comment/status` 返回 `data: true`，已回复并计入完成，自动跳过 |
-| 讨论评论发出后 `user_comment_num` 仍为 0 | 平台该字段恒为 0，不代表没回复；以 `discussions[].replied`（即 `student/comment/status`）为准 |
+| 讨论 `status: "already"` | 带 ykt 头的 `student/comment/status` 返回 `data: true`，已回复并计入完成，自动跳过 |
+| 讨论评论发出后 `user_comment_num` 仍为 0 | 平台该字段恒为 0，不代表没回复；以 `discussions[].replied`（带 ykt 头 `student/comment/status`）或 `leaf_info.finish` 为准 |
+| 评论发出后 `leaf_info.finish` 仍 false、学习进度不计完成 | 评论记到了云身份（`xtbz: cloud`）下。查询与发帖都必须带 `xtbz: ykt` + `classroom-id` 头；cloud 身份的 `student/comment/status` 会假阳返回 true，不能当完成依据 |
 | 讨论 `status: "error"` | 平台调用失败，按 `error` 稍后重试；回复成功后有 0.8–1.6s 间隔，不要并发 |
 | `reading-mark --leaf-pks` 传的值没反应 | 不在阅读叶子列表里的 `leaf_pk` 会被忽略；用导出里的 `readings[].leaf_pk`。不传 `--leaf-pks` 会逐个检查全部阅读，已完成的返回 `already`（幂等） |
 

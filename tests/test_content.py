@@ -322,8 +322,13 @@ class _DiscFakeClient:
         self.done = set(done)
         self.auto_finish = auto_finish
         self.posts = []
+        self.extra_headers_seen = []
+
+    def _video_headers(self, classroom_id):
+        return {"xtbz": "ykt", "classroom-id": str(classroom_id), "platform-id": "3"}
 
     async def _request(self, method, path, **kw):
+        self.extra_headers_seen.append(kw.get("extra_headers"))
         if path.endswith("/student/comment/status/"):
             return {"code": 0, "data": kw["params"]["leaf_id"] in self.done}
         if path.endswith("/unit/discussion/"):
@@ -354,6 +359,19 @@ def test_reply_discussions_already_via_comment_status(isolated_db, monkeypatch):
     assert r[str(pk1)]["finished"] is True
     assert len(client.posts) == 1 and client.posts[0]["topic_id"] == 901
     assert out["summary"]["ok"] == 1 and out["summary"]["already"] == 1
+
+
+def test_reply_discussions_uses_ykt_identity_headers(isolated_db, monkeypatch):
+    """评论和完成态查询都必须带 xtbz=ykt 头，否则会记到云身份、不完成学习进度。"""
+    cid, (pk0, _pk1) = _seed_discussions(isolated_db)
+    async def fake_sleep(_): return None
+    monkeypatch.setattr(C.asyncio, "sleep", fake_sleep)
+    client = _DiscFakeClient(set(), auto_finish=True)
+    out = asyncio.run(C.reply_discussions(client, [{"leaf_pk": int(pk0), "text": "评论"}]))
+    assert out["results"][str(pk0)]["status"] == "ok"
+    assert client.extra_headers_seen, "没有发出任何请求"
+    for h in client.extra_headers_seen:
+        assert h is not None and h.get("xtbz") == "ykt" and h.get("classroom-id") == "room-1"
 
 
 def test_reply_discussions_error_when_status_stays_false(isolated_db, monkeypatch):

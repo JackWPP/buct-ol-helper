@@ -370,7 +370,7 @@ ykt content overview                         # 8. 回查汇总
 | 内容类型 | 工具流程与平台行为 |
 | --- | --- |
 | 作业 | `content export` 解码全部题面 → Agent 作答 → `homework-submit`（服务端 `problem_apply`）→ 记录 `is_right` / `my_score`；**每题只有一次机会**，`my_count>0` 视为已提交并自动跳过 |
-| 讨论 | `content export` 拿讨论主题 → Agent 撰写回复 → `discussion-reply`（`/v/discussion/v2/comment/`）→ 用 `student/comment/status` 回查完成态；已回复的自动跳过（平台 `user_comment_num` 恒为 0，不作为判据） |
+| 讨论 | `content export` 拿讨论主题 → Agent 撰写回复 → `discussion-reply`（`/v/discussion/v2/comment/`）→ 用 `student/comment/status` 回查完成态；已回复的自动跳过。完成态按雨课堂 mooc 身份统计：查询与发帖都必须带 `xtbz: ykt` + `classroom-id` 头（`reply_discussions` 内置），缺头会把评论记到云身份下、`leaf_info.finish` 仍为 false、学习进度不计完成；`user_comment_num` 恒为 0，不作为判据 |
 | 推荐阅读 | `content export` 列出未完成阅读 → `reading-mark` 调 `user_article_finish`，幂等 |
 | 考试 | `exam-status` 探测状态（`submitted` = 已交卷，`status=4` 待批）→ `exam-start` 开卷取题（**开始计时**）→ Agent 作答 → `exam-submit`（内部 `answer_problem` 逐题作答 → `submit_paper` → 回查 `problem_results` / `cover`） |
 
@@ -431,7 +431,7 @@ npm run dist:mac               # 再打包 App（dist:mac 已包含上一步）
 | 心跳字段 | `i,et,p,n,lob,cp,fp,tp,sp,ts,u,uip,c,v,skuid,classroomid,cc,d,pg,sq,t,cards_id,slide,v_url` | `c`=course_id、`v`=leaf_id、`cc`=media ccid、`d`=时长、`u`=平台 user_id |
 | 心跳节奏 | 播放中每 5 秒一条 `et="heartbeat"`；每 30 秒批量 POST 一次（≤50 条） | 与前端 `sendHeartbeat` 节拍一致 |
 | 作业 | `GET /mooc-api/v1/lms/exercise/get_exercise_list/{ltid}/`、`POST /mooc-api/v1/lms/exercise/problem_apply/` | 题目文本为私有字体编码，需按字体映射还原；提交返回 `is_right` / `my_score` |
-| 讨论 | `POST /v/discussion/v2/comment/` | 按讨论主题提交回复 |
+| 讨论 | `POST /v/discussion/v2/comment/`（带 `xtbz: ykt` + `classroom-id` 头） | 按讨论主题提交回复；头决定评论归属的账号身份，缺了记到云身份下不计完成 |
 | 推荐阅读 | `GET /mooc-api/v1/lms/learn/user_article_finish_status/{lid}/`、`POST /mooc-api/v1/lms/learn/user_article_finish/{lid}/?cid=&sid=` | 标记阅读完成 |
 | 考试 | `POST /v/exam/gen_token`（取 `exam_host` / `token`）→ 考场登录 → `/exam_room/start_paper`、`show_paper`、`answer_problem`、`submit_paper`、`problem_results`、`cover`、`refresh_time` | 每题仅一次提交；交卷后 `status=4` 待批；`show_score` / `show_answer` 控制成绩与答案可见性 |
 

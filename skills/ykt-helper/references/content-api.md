@@ -78,7 +78,7 @@
 | `topic_id`、`topic_user_id` | 平台话题 id / 发帖人 id |
 | `user_comment_num` | 平台 `unit/discussion` 返回的字段，**实测恒为 0**，不能用来判断是否已回复 |
 | `commented` | 平台原始标记 |
-| `finished`、`replied` | 归一化布尔：`GET /v/discussion/v2/student/comment/status/`（前端 `get_forum_finish_status` 同款）返回 `data === true` 即已计入完成 |
+| `finished`、`replied` | 归一化布尔：带 `xtbz: ykt` + `classroom-id` 头请求 `GET /v/discussion/v2/student/comment/status/`（前端 `get_forum_finish_status` 同款）返回 `data === true` 即已计入完成 |
 | `prompt` | 话题引导语，纯文本 |
 | `topic_text` | 帖子正文，纯文本 |
 
@@ -191,7 +191,7 @@
 
 逐项 `status`：`ok`（带 `comment_id` 与 `finished: true`；提交后已复核 `student/comment/status` 为已完成）、`already`（带 `finished: true`；该接口已为已完成，自动跳过，不会重复发帖）、`invalid`（`item` 非对象、`leaf_pk` 不是整数、`leaf_pk` 不在讨论叶子列表、`text` 为空或超过 2000 字，`error` 说明）、`error`（平台调用失败，可重试；或评论已发出但完成状态仍为未完成，带 `comment_id` 与说明）。评论发出后若复核接口异常，返回 `status: "ok"`、`finished: false` 并带 `warning`。成功回复后间隔 0.8–1.6 秒。
 
-**完成态口径**：平台的 `user_comment_num` 在 `unit/discussion` 里恒为 0，评论发出后也不会变；是否已回复/已完成一律以 `GET /v/discussion/v2/student/comment/status/`（参数 `classroom_id`、`sku_id`、`leaf_id`）的 `data === true` 为准。无效 `leaf_id` 返回 `false`。`leaf_info` 的 `finish` 字段对讨论不可靠（可能来自其他账号的缓存口径），不要用它判断。
+**完成态口径**：平台的 `user_comment_num` 在 `unit/discussion` 里恒为 0，评论发出后也不会变；是否已回复/已完成一律以**带 `xtbz: ykt` + `classroom-id` 头**的 `GET /v/discussion/v2/student/comment/status/`（参数 `classroom_id`、`sku_id`、`leaf_id`）的 `data === true` 为准（无效 `leaf_id` 返回 `false`），它与 `leaf_info.finish`（学习进度）口径一致。**必须注意双身份**：同一个账号默认 `xtbz: cloud` 头是云身份，`xtbz: ykt` 头是 mooc 身份；不带 ykt 头发出的评论虽然让 cloud 下的 status 返回 true，但 `leaf_info.finish` 仍为 false、学习进度不计完成。所以 `reply_discussions` 的查询和发帖都会带 ykt 头；自己写探针时也要带。云端身份的 `student/comment/status` 会对云身份评论假阳返回 true，不能作为完成依据。
 
 ### 4.3 `reading-mark`
 

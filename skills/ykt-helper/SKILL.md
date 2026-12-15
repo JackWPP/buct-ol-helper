@@ -127,7 +127,7 @@ ykt content exam-status --exam-id <EXAM_ID> --json   # 交卷后回查
 
 - 看 `discussions[]` 中 `replied == false` 的条目：`leaf_pk`、`title`、`topic_text`、`prompt`。
 - 回复要切题、自然、不灌水；`text` 1–2000 字。文件格式：`[{"leaf_pk": 54, "text": "回复内容"}]`（也接受 `{"items": [...]}`）。
-- `ykt content discussion-reply --items /tmp/items.json --json`：已回复的自动返回 `already`；`invalid` 按 `error` 修正；`error` 可重试。完成态以平台 `student/comment/status`（导出里的 `replied` / `finished`）为准；话题里的 `user_comment_num` 恒为 0，不能用来判断是否回复过。
+- `ykt content discussion-reply --items /tmp/items.json --json`：已回复的自动返回 `already`；`invalid` 按 `error` 修正；`error` 可重试。完成态以带 `xtbz: ykt` + `classroom-id` 头的平台 `student/comment/status`（导出里的 `replied` / `finished`）为准；话题里的 `user_comment_num` 恒为 0，不能用来判断是否回复过。同一账号有 cloud / ykt 两个身份，不带 ykt 头发出的评论会记到云身份下、不计学习进度（`reply_discussions` 已内置该头）。
 
 ### 4.3 推荐阅读
 
