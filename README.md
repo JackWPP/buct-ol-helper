@@ -383,6 +383,30 @@ ykt content overview                         # 8. 回查汇总
 
 一条命令即可把 skill、CLI 与 MCP 工具（含上述内容工具）配置给 Codex / Claude Code / WorkBuddy：`ykt setup --client all`。
 
+### 5. Agent Autopilot：把整门课推进到 100% 的即用脚本
+
+`skills/ykt-helper/` 除说明文档外，还随包分发仅依赖 Python 标准库的 `scripts/ykt_autopilot.py`。`ykt setup` 会连同 `references/`、`scripts/` 一起安装，所以别人的 Agent 装好技能即可直接使用，不需要本仓库的 `.venv`：
+
+```bash
+SKILL_DIR=~/.codex/skills/ykt-helper         # Claude/WorkBuddy 改成对应 skills 路径
+RUN=~/ykt-autopilot-run
+
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" qr-create --workdir "$RUN"
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" qr-poll   --workdir "$RUN"      # 另一终端/后台；把 qr_path 给用户扫
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" prepare   --workdir "$RUN"      # 导出并拆分题面，供子 Agent 并行作答
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" validate  --workdir "$RUN" --available
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" homework  --workdir "$RUN" all --dry-run-only
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" homework  --workdir "$RUN" all
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" discussions --workdir "$RUN"
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" readings    --workdir "$RUN"
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" start-exam <EXAM_ID> --workdir "$RUN"  # 必须已获用户确认，开卷即计时
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" exam <EXAM_ID> --workdir "$RUN"
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" watch --workdir "$RUN"          # 监控视频；登录过期退出码 2
+python3 "$SKILL_DIR/scripts/ykt_autopilot.py" verify --workdir "$RUN" --refresh
+```
+
+它补齐的不只是单条命令：按课程/题量拆分作业任务、统一答案格式校验、作业 dry-run 与幂等状态、讨论/阅读/考试回查、扫码轮询与重新登录后的自动续跑、视频监控、最终平台核验与证据快照；多子 Agent 分工与故障处置见 [Autopilot 参考](skills/ykt-helper/references/autopilot.md)。
+
 ## 桌面客户端（Electron）· 开箱即用
 
 Release 页面提供 macOS 安装包：`ykt-helper-desktop-1.1.0-arm64.dmg` / `-mac.zip`（Apple Silicon）。
